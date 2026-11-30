@@ -1,0 +1,404 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage{iftex}
+\ifPDFTeX
+  \usepackage[utf8]{inputenc}
+  \usepackage[T1]{fontenc}
+  \usepackage{lmodern}
+\else
+  \usepackage{fontspec}
+\fi
+\usepackage[spanish,es-noquoting,es-tabla]{babel}
+\usepackage[margin=2.3cm]{geometry}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{multirow}
+\usepackage{xcolor}
+\usepackage{enumitem}
+\usepackage{caption}
+\usepackage{pgfplots}
+\pgfplotsset{compat=1.17}
+\usepackage[hidelinks]{hyperref}
+
+\setlist{itemsep=2pt,topsep=4pt}
+\captionsetup{font=small,labelfont=bf}
+\newcommand{\cod}[1]{\texttt{\small #1}}
+
+\title{\textbf{ChiNeutro: traducción del español de Chile al español neutro}\\[4pt]
+\large Informe final --- IIC3670 Procesamiento de Lenguaje Natural}
+\author{Mario Pedemonte \and Agustín Consolo \and Matías Araos \and Danko Leiva \and Antonio Cáceres}
+\date{Noviembre de 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+\noindent El español de Chile usa un léxico coloquial (modismos, verbos y expresiones como \textit{cachar}, \textit{pololear} o \textit{sacar la vuelta}) que los modelos de lenguaje generales entienden o reformulan de forma irregular. ChiNeutro ajusta modelos pequeños (2--5 mil millones de parámetros) para reescribir una frase chilena informal en español neutro, conservando su significado. Construimos un diccionario de 802 expresiones por \textit{scraping}, un dataset de 3.980 pares generado con Mistral-7B y reparado con Claude Opus 5.5, y un conjunto de evaluación fuera de dominio de 1.900 frases reales de Reddit Chile. Comparamos Gemma 4 E4B (con y sin pre-entrenamiento continuado sobre un corpus chileno), Qwen3.5-2B, mT0-large y mT5-large ajustados con LoRA, frente a sus versiones sin ajuste. El mejor modelo (Gemma 4 E4B) pasa de 7,6\,\% a 76,8\,\% de traducciones aceptables en test según un juez LLM, pero cae a 48,8\,\% en Reddit: el modelo aprendió la forma del dataset (\emph{un} chilenismo por frase, siempre reemplazado) más que el habla chilena real.
+\end{abstract}
+
+% ======================================================================
+\section{Contexto, motivación y solución propuesta}
+
+\paragraph{Contexto.} El español de Chile es una de las variedades del español con más léxico propio en el registro informal. Expresiones como \textit{al tiro} (inmediatamente), \textit{estar chato} (estar harto), \textit{fome} (aburrido) o \textit{hacer la cimarra} (faltar a clases) son de uso diario, cambian rápido y muchas veces tienen varios sentidos según el contexto. Los modelos de lenguaje se entrenan sobre todo con español estándar o de otras variedades, de modo que traducen estas expresiones de forma literal, las dejan sin tocar o las explican en lugar de reformularlas.
+
+\paragraph{Motivación.} Normalizar texto coloquial chileno a español neutro sirve para (i)~hacer accesible a otros hispanohablantes contenido escrito en Chile (redes sociales, foros, mensajes); (ii)~como paso previo para herramientas que funcionan peor con texto informal (análisis de sentimiento, extracción de información, traducción automática a otros idiomas); y (iii)~como caso de estudio de adaptación de modelos pequeños a una variedad dialectal con pocos recursos anotados. Nos interesan modelos pequeños porque se pueden ajustar y servir con el hardware de un curso (Colab y GPUs de consumo), a diferencia de los modelos de frontera, que resuelven bien la tarea pero no se pueden ajustar ni correr localmente.
+
+\paragraph{Objetivos.}
+\begin{enumerate}
+  \item Construir un recurso léxico de expresiones chilenas con definiciones y ejemplos reales.
+  \item Construir un dataset de pares (frase chilena, frase neutra) de calidad suficiente para ajuste supervisado.
+  \item Ajustar modelos pequeños con LoRA y medir cuánto mejoran frente a sus versiones sin ajuste.
+  \item Evaluar si la mejora se mantiene fuera del dominio del dataset, en comentarios reales de Reddit Chile.
+\end{enumerate}
+
+\paragraph{Solución propuesta.} La tarea se plantea como traducción monolingüe: la entrada es una frase en español chileno informal y la salida es la misma frase en español neutro, sin agregar ni quitar información y conservando el registro (una frase grosera sigue siendo informal). La solución tiene cuatro piezas (Figura~\ref{fig:pipeline}): un diccionario obtenido por \textit{scraping}; un dataset sintético generado con ese diccionario como contexto (RAG) y luego reparado con un LLM más capaz; el ajuste de varios modelos con un mismo split y un mismo prompt; y una evaluación con métricas automáticas y un juez LLM, en test y en Reddit.
+
+\begin{figure}[h]
+\centering
+\small
+\fbox{\begin{minipage}{0.95\linewidth}\centering
+\textbf{diccionariochileno.cl} (802 expresiones, 1.621 definiciones)
+$\;\rightarrow\;$ \textbf{Mistral-7B + RAG} (4.010 pares)
+$\;\rightarrow\;$ \textbf{reparación con Opus 5.5} (3.980 pares)\\[3pt]
+$\rightarrow\;$ \textbf{split estratificado} (3.184 / 399 / 397)
+$\;\rightarrow\;$ \textbf{LoRA}: Gemma 4 E4B, Qwen3.5-2B, mT0, mT5\\[3pt]
+$\rightarrow\;$ \textbf{evaluación}: BLEU, términos retenidos, BERTScore, juez Opus
+$\;\rightarrow\;$ \textbf{test} y \textbf{Reddit Chile} (1.900 frases)
+\end{minipage}}
+\caption{Flujo del proyecto.}
+\label{fig:pipeline}
+\end{figure}
+
+\paragraph{Cambios respecto de la propuesta.} La propuesta planteaba ajustar Mistral-7B-Instruct en dos fases, la segunda con un ``núcleo'' de frases traducidas a mano. Durante el proyecto hicimos tres cambios: (1)~el núcleo humano no alcanzó un tamaño útil, así que lo reemplazamos por una reparación completa del dataset sintético con Claude Opus 5.5; (2)~usar el mismo modelo para generar y para entrenar era un riesgo de sesgo que ya habíamos identificado, por lo que el modelo principal pasó a ser Gemma 4 E4B, distinto del generador; y (3)~las ``dos fases'' se reinterpretaron como un pre-entrenamiento continuado sobre un corpus chileno (paso~1) seguido del ajuste a la traducción (paso~2). Agregamos además tres familias de modelos para comparar arquitecturas.
+
+% ======================================================================
+\section{Levantamiento de datos}
+
+El proyecto usa cuatro fuentes con roles distintos (Tabla~\ref{tab:fuentes}). Solo los pares de traducción y el corpus chileno entran al entrenamiento; Reddit se usa únicamente para evaluar.
+
+\begin{table}[h]
+\centering\small
+\begin{tabularx}{\linewidth}{l X X r}
+\toprule
+Conjunto & Origen & Rol & Tamaño \\
+\midrule
+Diccionario & \textit{Scraping} de diccionariochileno.cl & Definiciones y ejemplos; contexto (RAG) para generar pares & 802 expr. \\
+Pares de traducción & Mistral-7B + RAG, reparado con Opus 5.5 & Ajuste supervisado (paso 2) y evaluación en val/test & 3.980 pares \\
+Corpus chileno & \textit{Chilean Spanish Corpus} (Hugging Face) & Pre-entrenamiento continuado de Gemma (paso 1) & 5\,M tokens \\
+Reddit Chile & r/chile y r/RepublicadeChile vía Arctic Shift & Solo evaluación fuera de dominio, sin referencia & 1.900 frases \\
+\bottomrule
+\end{tabularx}
+\caption{Fuentes de datos.}
+\label{tab:fuentes}
+\end{table}
+
+\subsection{Diccionario de chilenismos}
+
+\paragraph{Factibilidad.} Antes de extraer inspeccionamos el sitio con unas 98 solicitudes: el contenido es HTML simple, sin login ni JavaScript, y \cod{robots.txt} solo prohíbe \cod{/admin} y \cod{/vote}. En una muestra aleatoria de 60 términos (92 definiciones), el 100\,\% de los términos tenía frase de ejemplo (IC 95\,\%: 94--100\,\%), pero solo 61 de 92 ejemplos contenían el término de forma literal. La lista completa del sitio tiene 3.172 términos y 5.006 definiciones.
+
+\paragraph{Curatoría.} Los 3.172 términos se repartieron en cinco particiones, una por integrante, y cada uno eligió a mano los que corresponden a uso chileno real, descartando nombres propios (p.\,ej.\ personajes de teleseries), términos de internet no chilenos (\textit{fomo}, \textit{looksmaxxing}) y entradas sin sentido. Las variantes de escritura (mayúsculas, tildes, puntuación) se fusionaron con una clave normalizada. Quedaron 806 términos (Antonio 209, Matías 169, Mario 152, Agustín 146, Danko 130).
+
+\paragraph{Extracción.} El \textit{scraper} hizo una sola solicitud a la vez con 3\,s de pausa, se detenía ante errores 429 o 5xx y podía reanudarse. Se extrajo una sola vez (foto fija del 7 de noviembre de 2026) para que los splits no cambien. Resultado: 802 expresiones con 1.621 definiciones con ejemplo (4 términos no se encontraron), guardadas en \cod{rag\_documentos.jsonl} con sus variantes, votos y ejemplos.
+
+\subsection{Dataset de pares de traducción}
+
+\paragraph{Generación (Mistral-7B).} Para cada expresión se le dio a Mistral-7B-Instruct-v0.3 sus definiciones y ejemplos del diccionario como contexto y se le pidió generar cinco pares (frase chilena, frase neutra) en JSON. Se obtuvieron 4.010 pares para 802 expresiones. La calidad fue baja: el 22\,\% de las frases chilenas (901) no contenía la expresión, y en una revisión manual encontramos errores gramaticales (\textit{``hablar con ti''}), sentidos equivocados y frases neutras vagas que cambiaban el significado. Un filtro léxico dejaba 3.093 pares, pero no corregía los errores de sentido.
+
+\paragraph{Reparación (Claude Opus 5.5).} Reparamos el dataset completo con agentes de Claude Code (\cod{claude -p}, Opus 5.5) por lotes de expresiones. Cada agente recibió, por expresión, hasta seis definiciones con sus ejemplos y los pares de Mistral, y devolvió un par por cada par de entrada siguiendo reglas explícitas: usar \emph{una} definición por par, repartir los pares entre sentidos reales, frase chilena natural de 5 a 25 palabras que contenga la expresión, frase neutra que elimine \emph{todos} los chilenismos sin regionalismos de otros países y conservando persona, tiempo verbal y registro. La salida se validó con un JSON Schema y en Python; los lotes inválidos se reintentaron. Cada par quedó marcado como \textit{corregido} (54\,\%) o \textit{reescrito} (46\,\%), con una nota breve del cambio, y se conservaron los pares originales de Mistral para trazabilidad.
+
+\paragraph{Estadísticas del dataset final.}
+\begin{itemize}
+  \item 3.980 pares para 796 expresiones (6 expresiones descartadas por no tener un uso real), exactamente 5 pares por expresión.
+  \item 341 expresiones de varias palabras (42,8\,\%); 1.161 sentidos distintos (\cod{def\_id}).
+  \item Frases de 13,4 palabras en promedio (chilena) y 13,5 (neutra).
+  \item La expresión aparece en la frase chilena en el 93,5\,\% de los pares según búsqueda literal (el resto usa conjugaciones o variantes); la frase neutra elimina la expresión en el 99,7\,\%.
+\end{itemize}
+
+\paragraph{Split oficial.} Para que todos los modelos sean comparables fijamos un único split (semilla 42, determinista), estratificado por expresión: de los 5 pares de cada expresión, 4 van a train y 1 va a val o a test, alternando. Además, el par que sale se elige entre sentidos que tienen otro par en train. Resultado: 3.184 / 399 / 397 pares, con la misma proporción de expresiones de varias palabras (42,8--42,9\,\%) y de pares corregidos/reescritos en los tres. Este diseño mide la traducción de frases \emph{nuevas} con expresiones \emph{ya vistas}; no mide generalización a expresiones nuevas, que es lo que evalúa Reddit.
+
+\subsection{Corpus chileno para el pre-entrenamiento continuado}
+
+Para el paso~1 de Gemma usamos el \textit{Chilean Spanish Corpus} (Hugging Face), que mezcla Twitter, noticias y páginas web chilenas (mC4). En la exploración vimos que gran parte del texto web y de noticias es español estándar o ruido (bots, menús de navegación), así que armamos un subconjunto de 5\,M tokens en el que el 80\,\% de los tokens de Twitter sale de textos con densidad suficiente de marcadores coloquiales (\textit{po}, \textit{cachai}, voseo chileno) o de expresiones del diccionario.
+
+\subsection{Reddit Chile: evaluación fuera de dominio}
+
+\paragraph{Recolección.} Usamos la API pública de Arctic Shift, un archivo de Reddit. Como su búsqueda de texto se corta por tiempo, muestreamos al azar: 1.500 solicitudes, cada una con los 100 comentarios siguientes a un instante uniforme (70\,\% a r/chile desde 2014, 30\,\% a r/RepublicadeChile desde 2020). Se leyeron 143.074 comentarios.
+
+\paragraph{Extracción y selección.} Se descartaron bots y comentarios borrados, se quitaron citas y markdown, y cada comentario se partió en oraciones. Se buscaron las 823 formas del diccionario con coincidencia exacta de palabras completas y se dejaron oraciones de 5 a 40 palabras, sin URL y sin repetir: 20.379 candidatas. Luego se eligieron como máximo 5 frases por expresión, priorizando expresiones de varias palabras y raras. Resultado: 1.900 frases (1.364 de r/chile y 536 de r/RepublicadeChile, 2014--2026) que cubren 519 de las 802 expresiones; 257 expresiones no aparecen en ningún comentario.
+
+\paragraph{Limitaciones.} El muestreo es uniforme en el tiempo, no por comentario, y las frases de una misma ventana no son independientes. La búsqueda es literal, así que entran palabras que también son neutras (\textit{dale}, \textit{micro}, \textit{completo}) aunque se usen en su sentido corriente. No hay traducción de referencia.
+
+\subsection{Privacidad, licencias y uso de los datos}
+
+\begin{itemize}
+  \item \textbf{Diccionario.} Se respetó \cod{robots.txt} y un ritmo prudente (1 solicitud cada 3\,s, sin paralelizar). No se guardaron los seudónimos de los autores de las definiciones. El sitio declara \textit{copyright} sin términos de uso explícitos; usamos los datos solo con fines académicos y citamos la fuente y la fecha de extracción.
+  \item \textbf{Reddit.} Se anonimizaron nombres de usuario, correos, RUT y teléfonos en las frases y en su contexto. El texto de Reddit \emph{no} está en el repositorio público de GitHub (está en \cod{.gitignore}); se guarda en un repositorio privado de Hugging Face con acceso a pedido. Solo se publican métricas agregadas. Se cita Arctic Shift como fuente.
+  \item \textbf{Modelos generadores.} Los pares son sintéticos: no contienen datos personales. Mistral-7B y Gemma 4 se usaron bajo sus licencias; las llamadas a Opus se hicieron con cuentas de Claude Code de los integrantes.
+  \item \textbf{Contenido ofensivo.} El diccionario incluye garabatos y expresiones vulgares, que son parte real del habla chilena. Se mantuvieron, con la regla de que la frase neutra conserve un registro informal de uso general en vez de censurarla o volverla formal.
+\end{itemize}
+
+% ======================================================================
+\section{Diseño experimental}
+
+\subsection{Modelos}
+
+\begin{table}[h]
+\centering\small
+\begin{tabularx}{\linewidth}{l l X l}
+\toprule
+Modelo & Tipo & Configuración del ajuste & Hardware \\
+\midrule
+Gemma 4 E4B (base) & decoder & Paso 1 opcional (LoRA solo FFN, $r\in\{32,64,128\}$, 5\,M tokens) + paso 2 (LoRA atención+FFN, $r\in\{8,16,32\}$, LR $2\cdot10^{-4}$, 3 épocas, lote 16) & Colab L4/A100 \\
+Gemma 4 E4B \textit{-it} & decoder & Paso 2 con plantilla de chat, $r\in\{8,16,32\}$, LR $7\cdot10^{-4}$ & Colab L4/A100 \\
+Qwen3.5-2B & decoder & LoRA $r=16$ en atención, Gated DeltaNet y MLP; LR $2\cdot10^{-4}$, 4 épocas & RTX 5070 12\,GB \\
+mT0-large / mT5-large & enc.-dec. & LoRA $r=16$ en atención y MLP; LR $5\cdot10^{-4}$, 6 épocas, fp32 & Colab T4 \\
+\bottomrule
+\end{tabularx}
+\caption{Modelos ajustados. En todos: $\alpha=2r$, \textit{dropout} 0,05, \textit{scheduler} coseno, semilla 42 y se conserva la época con menor pérdida de validación.}
+\label{tab:modelos}
+\end{table}
+
+\paragraph{Por qué estos modelos.} Gemma 4 E4B es el modelo principal: es multilingüe, cabe en una GPU de Colab con LoRA en bf16 y es distinto del generador del dataset (Mistral) y del reparador/juez (Opus). Qwen3.5-2B permite ver qué pasa con un decoder más chico que corre en una GPU de consumo. mT0 y mT5 representan la arquitectura encoder-decoder clásica de traducción; mT0 además está ajustado a instrucciones, lo que permite separar el efecto del ajuste a instrucciones previo.
+
+\paragraph{Pre-entrenamiento continuado (paso 1).} La hipótesis era que exponer a Gemma a habla chilena real antes del ajuste de traducción mejoraría su conocimiento del léxico, sobre todo fuera de dominio. El paso~1 entrena un adaptador LoRA solo en la FFN (donde se asume que vive el conocimiento léxico) con predicción del siguiente token sobre el corpus chileno; el adaptador se fusiona y luego se entrena el paso~2. Los LR de ambos pasos se eligieron con un barrido previo.
+
+\subsection{Criterios del diseño experimental}
+
+\begin{itemize}
+  \item \textbf{Un split para todos.} Todos los modelos usan el split oficial; val sirve para elegir configuración y época, y test solo para el resultado final. La configuración final de Gemma se eligió por BLEU en val sin mirar test.
+  \item \textbf{Mismo prompt y decodificación.} Todos los modelos (ajustados y sin ajustar) reciben la misma instrucción (\textit{``Traduce la frase del español de Chile al español neutro''}), en formato de completación para los modelos base y con plantilla de chat para los instruct. Generación \textit{greedy} y se toma la primera línea. Así, la comparación ajustado vs.\ sin ajuste es justa.
+  \item \textbf{Mismo LoRA para comparar arquitecturas.} Qwen, mT0 y mT5 usan $r=16$, $\alpha=32$, el valor central del paso~2 de Gemma.
+  \item \textbf{Pérdida solo sobre la respuesta} en los decoders, para que el modelo no aprenda a reproducir el prompt.
+  \item \textbf{Ablación de rango en Gemma:} 11 configuraciones que cruzan punto de partida (base, \textit{-it}, base + paso~1) y rango del paso~2 (8, 16, 32), más el rango del paso~1 (32, 64, 128).
+  \item \textbf{Línea base (\textit{baseline}).} Cada modelo se evalúa también sin ajuste con el mismo prompt. Agregamos Qwen3.5-4B y Opus 5.5 sin ajuste como referencias; Opus es un techo inflado, porque reescribió las referencias y es el juez.
+  \item \textbf{Evaluación fuera de dominio.} Reddit nunca entra al entrenamiento ni se usa para elegir configuraciones. Se evalúan las configuraciones ya elegidas en val.
+\end{itemize}
+
+\subsection{Métricas}
+
+El pipeline de evaluación del grupo (\cod{evaluacion/}) recibe un CSV con las predicciones de cualquier modelo y calcula cuatro métricas. Ninguna basta por sí sola: BLEU premia copiar la frase de entrada, porque la referencia repite gran parte de ella; la retención de términos premia borrar la expresión aunque se pierda el sentido. Por eso la métrica principal es la del juez.
+
+\begin{table}[h]
+\centering\small
+\begin{tabularx}{\linewidth}{l X X}
+\toprule
+Métrica & Qué mide & Límite \\
+\midrule
+BLEU & Coincidencia de n-gramas con la referencia (\cod{sacrebleu}) & No mide significado; alto si se copia la entrada \\
+Términos retenidos (\%, $\downarrow$) & \% de expresiones chilenas detectadas en la entrada que siguen en la salida. El detector reconoce conjugaciones, género y número (encuentra la expresión en el 89\,\% de las frases del dataset, con 0,4\,\% de falsos positivos) & Premia borrar la expresión aunque se cambie el sentido \\
+BERTScore F1 & Similitud semántica (\cod{xlm-roberta-large}, reescalado) contra la referencia; en Reddit, contra la entrada & En Reddit no es comparable con test \\
+Juez LLM & Opus 5.5 con rúbrica fija, en lotes de 20 y sin saber qué modelo generó cada salida: sentido (1--5), fluidez (1--5), jerga eliminada (\%) y \textbf{aceptable} (\%: un editor la publicaría tal cual) & Opus reescribió las referencias: posible sesgo a favor de su estilo \\
+\bottomrule
+\end{tabularx}
+\caption{Métricas de evaluación.}
+\label{tab:metricas}
+\end{table}
+
+El juez se corre solo en test y en Reddit, y solo para las configuraciones finales, para ahorrar cuota. Sus veredictos se guardan en un caché, de modo que repetir una evaluación no cambia el resultado.
+
+% ======================================================================
+\section{Resultados consolidados}
+
+\subsection{Línea base: modelos sin ajuste}
+
+\begin{table}[h]
+\centering\small
+\setlength{\tabcolsep}{4pt}\begin{tabular}{l r r r r r r r}
+\toprule
+Modelo (sin ajuste) & BLEU & Ret.\,\%\,$\downarrow$ & BERTSc. & Sentido & Fluidez & Jerga elim.\,\% & \textbf{Acept.\,\%} \\
+\midrule
+Opus 5.5 (techo) & 77,4 & 1,7 & 0,878 & 4,73 & 4,92 & 98,7 & 93,5 \\
+Gemma 4 E4B \textit{-it} & 60,7 & 11,0 & 0,779 & 3,53 & 4,57 & 80,9 & 42,3 \\
+Qwen3.5-4B & 51,1 & 36,1 & 0,716 & 2,87 & 3,98 & 49,6 & 16,6 \\
+Gemma 4 E4B base & 19,0 & 37,5 & 0,433 & 1,95 & 4,31 & 57,7 & 7,6 \\
+mT0-large & 46,1 & 80,6 & 0,623 & 2,39 & 3,94 & 10,8 & 3,0 \\
+Qwen3.5-2B & 46,9 & 65,6 & 0,655 & -- & -- & -- & -- \\
+\bottomrule
+\end{tabular}
+\caption{Modelos sin ajuste en test (397 frases). Qwen3.5-2B sin ajuste se evaluó sin juez en test.}
+\label{tab:baseline}
+\end{table}
+
+Sin ajuste, solo Gemma \textit{-it} hace la tarea de forma razonable (42\,\% aceptable). mT0 copia la frase casi tal cual (80\,\% de los términos siguen) y aun así obtiene BLEU 46, lo que muestra que BLEU no basta. Gemma base muchas veces repite la instrucción en vez de traducir.
+
+\subsection{Modelos ajustados en test}
+
+\begin{table}[h]
+\centering\small
+\setlength{\tabcolsep}{4pt}\begin{tabular}{l r r r r r r r}
+\toprule
+Modelo ajustado & BLEU & Ret.\,\%\,$\downarrow$ & BERTSc. & Sentido & Fluidez & Jerga elim.\,\% & \textbf{Acept.\,\%} \\
+\midrule
+Gemma p2 $r16$ & 74,6 & 1,1 & 0,865 & 4,40 & 4,83 & 96,7 & \textbf{77,6} \\
+Gemma p1 $r32$ + p2 $r8$$^{*}$ & 74,9 & 1,1 & 0,868 & 4,41 & 4,79 & 97,0 & 76,8 \\
+Gemma \textit{-it}, p2 $r8$ & 75,1 & 1,4 & 0,861 & 4,28 & 4,71 & 96,5 & 72,3 \\
+Qwen3.5-2B, LoRA $r16$ & 70,0 & 2,0 & 0,828 & 3,76 & 4,41 & 91,9 & 49,6 \\
+mT0-large, LoRA $r16$ & 64,1 & 7,9 & 0,791 & 3,10 & 4,23 & 86,1 & 27,5 \\
+mT5-large, LoRA $r16$ & 62,0 & 12,1 & 0,783 & 3,09 & 4,25 & 80,1 & 24,4 \\
+\bottomrule
+\end{tabular}
+\caption{Modelos ajustados en test (p1/p2: paso 1/paso 2 de Gemma). $^{*}$Configuración de Gemma elegida en val.}
+\label{tab:test}
+\end{table}
+
+El ajuste mejora a todos los modelos frente a su línea base: Gemma base pasa de 7,6\,\% a 76,8\,\% aceptable, Gemma \textit{-it} de 42,3\,\% a 72,3\,\% y mT0 de 3,0\,\% a 27,5\,\%. Qwen3.5-2B baja la retención de términos de 65,6\,\% a 2,0\,\% y sube BLEU de 46,9 a 70,0. El orden entre arquitecturas es claro: los decoders de Gemma $>$ Qwen3.5-2B $>$ mT0 $\approx$ mT5. Partir de Gemma base da algo mejor que partir de \textit{-it}.
+
+\subsection{Ablación de Gemma 4 E4B en validación}
+
+\begin{table}[h]
+\centering\small
+\begin{tabular}{l l r r r}
+\toprule
+Partida & Rangos & BLEU val & Ret.\,\%\,$\downarrow$ & BERTScore \\
+\midrule
+base + paso 1 & p1 $r32$, p2 $r8$ & \textbf{74,22} & 1,7 & 0,866 \\
+base & p2 $r16$ & 73,84 & 1,7 & 0,863 \\
+base + paso 1 & p1 $r32$, p2 $r16$ & 73,72 & 2,3 & 0,864 \\
+base & p2 $r8$ & 73,50 & 1,4 & 0,863 \\
+\textit{-it} & p2 $r8$ & 73,43 & 2,6 & 0,857 \\
+base + paso 1 & p1 $r32$, p2 $r32$ & 73,34 & 0,6 & 0,863 \\
+base + paso 1 & p1 $r64$, p2 $r16$ & 73,16 & 2,3 & 0,861 \\
+base & p2 $r32$ & 72,91 & 1,4 & 0,860 \\
+\textit{-it} & p2 $r16$ & 72,87 & 1,1 & 0,861 \\
+base + paso 1 & p1 $r128$, p2 $r16$ & 72,12 & 1,4 & 0,854 \\
+\textit{-it} & p2 $r32$ & 70,65 & 4,6 & 0,846 \\
+\bottomrule
+\end{tabular}
+\caption{Las 11 configuraciones de Gemma en val (399 frases), ordenadas por BLEU.}
+\label{tab:ablacion}
+\end{table}
+
+Las diferencias entre configuraciones son pequeñas (BLEU 72--74 salvo \textit{-it} $r32$). Rangos chicos ($r$ 8--16) funcionan igual o mejor que $r32$, y un paso~1 con rango alto ($r128$) empeora. La ventaja del paso~1 en val (74,22 frente a 73,84) es menor que la variación entre rangos y no se repite en test, así que no es concluyente con una sola semilla.
+
+\subsection{Evaluación fuera de dominio: Reddit Chile}
+
+\begin{table}[h]
+\centering\small
+\begin{tabular}{l r r r r r r}
+\toprule
+Modelo & Ret.\,\%\,$\downarrow$ & Sentido & Fluidez & Jerga elim.\,\% & \textbf{Acept.\,\%} & Acept.\ test \\
+\midrule
+Gemma base, paso 2 $r16$ & 8,2 & 3,78 & 4,36 & 96,0 & \textbf{49,2} & 77,6 \\
+Gemma base, paso 1 + 2$^{*}$ & 8,4 & 3,75 & 4,36 & 96,1 & 48,8 & 76,8 \\
+Gemma \textit{-it}, paso 2 $r8$$^{\dagger}$ & 10,5 & 3,64 & 4,28 & 93,5 & 45,3 & 72,3 \\
+Qwen3.5-2B ajustado & 10,1 & 2,98 & 3,77 & 90,6 & 19,8 & 49,6 \\
+Qwen3.5-2B sin ajuste & 73,6 & 2,84 & 3,48 & 28,7 & 9,7 & -- \\
+mT5-large ajustado & 20,5 & 2,78 & 3,46 & 71,6 & 14,5 & 24,4 \\
+mT0-large ajustado & 17,3 & 2,74 & 3,46 & 77,9 & 14,1 & 27,5 \\
+\bottomrule
+\end{tabular}
+\caption{Reddit Chile (1.900 frases, sin referencia). $^{*}$Elegida en val. $^{\dagger}$Juez en 1.053 de 1.900 frases.}
+\label{tab:reddit}
+\end{table}
+
+\begin{figure}[h]
+\centering
+\begin{tikzpicture}
+\begin{axis}[
+  ybar, bar width=9pt, width=0.92\linewidth, height=5.2cm,
+  ylabel={Aceptable (\%)}, ymin=0, ymax=90,
+  symbolic x coords={Gemma p2,Gemma p1+2,Gemma it,Qwen 2B,mT5,mT0},
+  xtick=data, x tick label style={font=\small},
+  legend style={at={(0.98,0.97)},anchor=north east,font=\small,draw=none},
+  nodes near coords, nodes near coords style={font=\tiny},
+  enlarge x limits=0.1,
+]
+\addplot[fill=blue!55,draw=blue!70] coordinates {(Gemma p2,77.6) (Gemma p1+2,76.8) (Gemma it,72.3) (Qwen 2B,49.6) (mT5,24.4) (mT0,27.5)};
+\addplot[fill=orange!70,draw=orange!80] coordinates {(Gemma p2,49.2) (Gemma p1+2,48.8) (Gemma it,45.3) (Qwen 2B,19.8) (mT5,14.5) (mT0,14.1)};
+\legend{Test,Reddit}
+\end{axis}
+\end{tikzpicture}
+\caption{Traducciones aceptables según el juez, en test y en Reddit, para los modelos ajustados.}
+\label{fig:caida}
+\end{figure}
+
+Todos los modelos caen fuera de dominio (Figura~\ref{fig:caida}). Gemma pierde unos 28 puntos de aceptabilidad y su sentido medio baja de 4,4 a 3,75, mientras que la eliminación de jerga casi no cambia (96\,\%). En Gemma base $r16$, uno de cada cinco casos (384 de 1.900, sentido $\le 2$) cambia o pierde lo que decía la frase. Aun así, el ajuste ayuda en Reddit: Qwen3.5-2B duplica su aceptabilidad (9,7\,\% $\to$ 19,8\,\%) y baja la retención de términos de 73,6\,\% a 10,1\,\%.
+
+% ======================================================================
+\section{Discusión, conclusiones y lecciones aprendidas}
+
+\subsection{Discusión de resultados}
+
+\paragraph{El ajuste funciona dentro del dominio.} Con solo 3.184 pares y LoRA, un modelo de 4\,B de parámetros pasa de casi no hacer la tarea a producir traducciones publicables en tres de cada cuatro casos. El tamaño y el tipo de modelo importan: Gemma 4 E4B supera con holgura a Qwen3.5-2B, y ambos decoders superan a mT0 y mT5. Que mT0 (ajustado a instrucciones) y mT5 terminen casi iguales indica que, con LoRA y datos suficientes, el ajuste a instrucciones previo pesa poco en esta tarea; lo mismo se ve en Gemma base frente a \textit{-it}.
+
+\paragraph{El pre-entrenamiento continuado no dio una ventaja neta.} El paso~1 sobre el corpus chileno tenía sentido para mejorar el conocimiento del léxico, pero en test y en Reddit las configuraciones con y sin paso~1 son equivalentes. En Reddit fallan en la misma proporción (379 y 384 casos con sentido $\le 2$) y comparten 231 de esos errores. El paso~1 arregla algunas expresiones (\textit{funar}, \textit{encañao}, \textit{paco}) y rompe otras (\textit{sapear} $\to$ ``buscar marihuana''). Con 5\,M tokens, de los que solo una parte es habla coloquial, el modelo ve cada expresión pocas veces.
+
+\paragraph{La caída en Reddit viene de la forma del dataset.} Analizando los casos con sentido $\le 2$ según los comentarios del juez, los errores se agrupan en: (1)~reemplazar la expresión por otra con otro significado (\textit{rusio} ``rubio'' $\to$ ``ruso''); (2)~borrar la expresión y con ella el núcleo de la frase; (3)~leer mal palabras ambiguas o referencias locales (\textit{UDI}, el partido, $\to$ ``universidad''; \textit{taco}, atasco, queda igual); (4)~inventar contenido; y, en menor medida, (5)~dejar la jerga sin tocar. Los tres primeros tienen una causa común: en el dataset cada frase chilena se escribió alrededor de \emph{una} expresión y la frase neutra \emph{siempre} la elimina (99,7\,\%). El modelo aprendió la regla ``hay exactamente un chilenismo y hay que reemplazarlo''. En Reddit hay palabras ambiguas usadas en su sentido corriente, frases con varias expresiones, garabatos y escritura fonética (\textit{podi}, \textit{detonao}), y no existe en el entrenamiento ningún ejemplo que enseñe a dejar una frase igual o a parafrasear con prudencia cuando la expresión es opaca.
+
+\paragraph{Las métricas automáticas premian el comportamiento que falla.} En Reddit, Gemma elimina la jerga en el 96\,\% de los casos y retiene solo el 8\,\% de los términos, pero cambia el sentido en uno de cada cinco. ``Términos retenidos'' y ``jerga eliminada'' no ven ese error; BLEU tampoco, porque premia copiar. Solo una métrica de sentido (juez o humanos) lo detecta.
+
+\subsection{Conclusiones}
+
+\begin{enumerate}
+  \item Es posible ajustar un modelo pequeño (Gemma 4 E4B, LoRA $r$ 8--16) para normalizar español chileno a neutro con alta calidad dentro del dominio del dataset (77\,\% aceptable en test, frente a 8\,\% sin ajuste y 42\,\% de la versión instruct sin ajuste).
+  \item Fuera de dominio la calidad cae a menos de la mitad (49\,\% aceptable en Reddit). La causa principal es la estructura del dataset, no la capacidad del modelo ni los hiperparámetros: todas las configuraciones caen de forma parecida.
+  \item El pre-entrenamiento continuado sobre un corpus chileno, con el presupuesto usado, no mejora ni dentro ni fuera de dominio.
+  \item Reparar un dataset sintético de baja calidad con un LLM más capaz fue la decisión que más mejoró el proyecto: los pares de Mistral tenían errores en una gran fracción de los casos, y el dataset reparado permitió entrenar modelos útiles.
+\end{enumerate}
+
+\subsection{Lecciones aprendidas}
+
+\begin{itemize}
+  \item \textbf{La evaluación fuera de dominio debe estar desde el principio.} Test comparte la distribución de train y sobreestimó la calidad en unos 28 puntos. Sin Reddit habríamos concluido que el problema estaba resuelto.
+  \item \textbf{El dataset debe incluir los casos ``negativos''.} Habría que agregar un 15--25\,\% de pares de otros tipos, sacados del corpus y nunca de Reddit: palabras ambiguas en su sentido neutro (la frase queda igual), frases sin jerga (copia exacta), frases con varias expresiones y ruido, y paráfrasis conservadoras para expresiones opacas, donde prime el sentido sobre la eliminación de la jerga.
+  \item \textbf{Hay fallas que ningún formato de pares arregla.} Las expresiones que el modelo nunca vio (\textit{rusio}, \textit{inti}) requieren conocimiento del léxico: un RAG con el diccionario en inferencia o un pre-entrenamiento con más cobertura.
+  \item \textbf{Una métrica de sentido es indispensable}, y el juez LLM debe calibrarse con evaluación humana. Planificamos esa calibración, pero no alcanzamos a hacer una evaluación humana sistemática; es la principal deuda de este trabajo, sobre todo porque el juez (Opus) también reescribió las referencias.
+  \item \textbf{Fijar el split y el pipeline de evaluación temprano} permitió que cinco personas entrenaran modelos distintos en hardware distinto y aun así obtuvieran resultados comparables.
+  \item \textbf{Una sola semilla no alcanza} para distinguir configuraciones cuyas diferencias son de décimas de BLEU; varias semillas habrían evitado sobreinterpretar la ablación.
+  \item \textbf{La infraestructura cuesta tiempo.} Las sesiones de Colab se cortan y el Hub de Hugging Face limita los commits por hora; tuvimos que diseñar checkpoints reanudables y un monitoreo que no bloqueara las sesiones.
+\end{itemize}
+
+% ======================================================================
+\clearpage
+\section{Uso de inteligencia artificial}
+
+Usamos IA generativa en casi todas las etapas, tanto como componente del sistema (generación de datos, juez) como de asistente de programación y redacción. Todas las decisiones de diseño, la selección de términos y la revisión de resultados las hizo el equipo.
+
+\begin{table}[h]
+\centering\small
+\begin{tabularx}{\linewidth}{l l X}
+\toprule
+Etapa & Herramienta & Uso concreto \\
+\midrule
+Diseño y planificación & Claude & Apoyo para estructurar el documento de propuesta y el plan de trabajo a partir de nuestras ideas y del \textit{feedback} recibido. \\
+\textit{Scraping} del diccionario & Claude Code & Escribió y ejecutó el \textit{scraper} y el estudio de factibilidad; la extracción se corrió como rutina de Claude Code en la nube (los commits ``Avance del scraping'' aparecen con autor \textit{Claude}). La selección de términos fue manual. \\
+Generación de pares & Mistral-7B-Instruct & Generó los 4.010 pares iniciales con RAG sobre el diccionario (componente del sistema). \\
+Reparación del dataset & Claude Opus 5.5 (\cod{claude -p}) & Agentes por lotes corrigieron o reescribieron cada par según reglas escritas por nosotros, con salida validada por JSON Schema. Los 3.980 pares finales son de Opus. \\
+Muestreo de Reddit & Claude Code & Escribió el script de muestreo y anonimización; la recolección de 143\,mil comentarios corrió como rutina de Claude Code en la nube. \\
+Código de entrenamiento & Claude Code & Asistió en la escritura de los notebooks de Gemma, Qwen y mT5/mT0 y de los scripts de lanzamiento y monitoreo. Claude Code también operó las sesiones de Colab mediante un servidor MCP para lanzar y seguir corridas. \\
+Evaluación & Claude Code; Opus 5.5 & Claude Code asistió en el pipeline \cod{evaluacion/} (detector de jerga, métricas). Opus 5.5 es el juez LLM de la evaluación y el techo de la línea base. \\
+Análisis & Claude Code & Apoyo en el análisis de errores en Reddit (agrupar los comentarios del juez) y en la redacción de los README de resultados. \\
+Presentación de avance & Claude, Gemini & Claude redactó un prompt y borradores; se usó para generar la presentación del video de avance. \\
+Este informe & Claude Code (Opus 5.5) & Armó la plantilla en \LaTeX{} (estructura de secciones según la rúbrica, formato de tablas y figura) e indicó qué contenido debía ir en cada sección, a partir del repositorio. La redacción del informe la hizo cada integrante en la sección que le correspondía. \\
+\bottomrule
+\end{tabularx}
+\caption{Uso de IA por etapa.}
+\label{tab:ia}
+\end{table}
+
+\paragraph{Riesgos que consideramos.} (1)~Opus reescribió las referencias \emph{y} es el juez, por lo que puede favorecer salidas con su estilo; por eso lo tratamos como techo inflado y no comparamos ningún modelo contra él como si fuera un competidor. (2)~El juez no sabe qué modelo generó cada salida y usa una rúbrica fija. (3)~Los modelos ajustados son distintos de los que generaron y repararon los datos, lo que reduce el sesgo de autogeneración que la propuesta identificaba.
+
+% ======================================================================
+\section{Créditos}
+
+
+\begin{table}[h]
+\centering\small
+\begin{tabularx}{\linewidth}{l X p{3.8cm}}
+\toprule
+Integrante & Aportes técnicos & Sección del informe \\
+\midrule
+Mario Pedemonte & Módulo de \textit{scraping}, estudio de factibilidad y reparto de términos; diccionario y RAG; reparación del dataset con Opus; split oficial; pipeline completo de Gemma 4 E4B (pasos 1 y 2, barridos de LR, ablación de rango); muestreo de Reddit Chile y evaluación de Gemma fuera de dominio. & Levantamiento de datos; coordina Uso de IA \\
+Agustín Consolo & Generación del dataset inicial con Mistral-7B; ajuste y evaluación de Qwen3.5-2B (val y test); predicciones de Qwen ajustado y sin ajustar en Reddit. & Contexto y solución propuesta \\
+Matías Araos & Creación y administración del repositorio; pipeline de evaluación genérico (BLEU, detector de términos retenidos, BERTScore, juez Opus con caché). & Diseño experimental \\
+Danko Leiva & Ajuste LoRA de mT0-large y mT5-large y su evaluación en val y test; evaluación de mT0/mT5 en Reddit con juez. & Discusión y conclusiones \\
+Antonio Cáceres & Línea base sin ajuste (Gemma 4 E4B base e \textit{-it}, Qwen3.5-4B, mT0-large y Opus 5.5) en test; juez Opus para Qwen3.5-2B en test y en Reddit. & Resultados consolidados \\
+\bottomrule
+\end{tabularx}
+\caption{Créditos.}
+\label{tab:creditos}
+\end{table}
+
+\paragraph{Código y datos.} \url{https://github.com/matiaraos/NLP-ChiNeutro}.
+
+\end{document}
