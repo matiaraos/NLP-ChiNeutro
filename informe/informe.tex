@@ -98,13 +98,13 @@ Reddit Chile & r/chile y r/RepublicadeChile vía Arctic Shift & Solo evaluación
 
 \paragraph{Curatoría.} Los 3.172 términos se repartieron en cinco particiones, una por integrante, y cada uno eligió a mano los que corresponden a uso chileno real, descartando nombres propios (p.\,ej.\ personajes de teleseries), términos de internet no chilenos (\textit{fomo}, \textit{looksmaxxing}) y entradas sin sentido. Las variantes de escritura (mayúsculas, tildes, puntuación) se fusionaron con una clave normalizada. Quedaron 806 términos (Antonio 209, Matías 169, Mario 152, Agustín 146, Danko 130).
 
-\paragraph{Extracción.} El \textit{scraper} hizo una sola solicitud a la vez con 3\,s de pausa, se detenía ante errores 429 o 5xx y podía reanudarse. Se extrajo una sola vez (foto fija del 7 de noviembre de 2026) para que los splits no cambien. Resultado: 802 expresiones con 1.621 definiciones con ejemplo (4 términos no se encontraron), guardadas en \cod{rag\_documentos.jsonl} con sus variantes, votos y ejemplos.
+\paragraph{Extracción.} El \textit{scraper} hizo una sola solicitud a la vez con 3\,s de pausa, se detenía ante errores 429 o 5xx y podía reanudarse. Se extrajo una sola vez (foto fija del 7 de noviembre de 2026) para que los splits no cambien. Resultado: 802 expresiones con 1.621 definiciones con ejemplo (4 términos no se encontraron).
 
 \subsection{Dataset de pares de traducción}
 
-\paragraph{Generación (Mistral-7B).} Para cada expresión se le dio a Mistral-7B-Instruct-v0.3 sus definiciones y ejemplos del diccionario como contexto y se le pidió generar cinco pares (frase chilena, frase neutra) en JSON. Se obtuvieron 4.010 pares para 802 expresiones. La calidad fue baja: el 22\,\% de las frases chilenas (901) no contenía la expresión, y en una revisión manual encontramos errores gramaticales (\textit{``hablar con ti''}), sentidos equivocados y frases neutras vagas que cambiaban el significado. Un filtro léxico dejaba 3.093 pares, pero no corregía los errores de sentido.
+\paragraph{Generación (Mistral-7B).} Para cada expresión se le dio a Mistral-7B-Instruct-v0.3 sus definiciones y ejemplos del diccionario como contexto y se le pidió generar cinco pares (frase chilena, frase neutra) en JSON. Se obtuvieron 4.010 pares para 802 expresiones. La calidad fue baja: el 22\,\% de las frases chilenas (901) no contenía la expresión, y en una revisión manual encontramos errores gramaticales (\textit{``hablar con ti''}), sentidos equivocados y frases neutras vagas que cambiaban el significado. Parte del problema es que Mistral-7B no maneja bien ni siquiera el español estándar, así que no se le podía pedir que imitara con soltura el habla chilena. Un filtro léxico dejaba 3.093 pares, pero no corregía los errores de sentido.
 
-\paragraph{Reparación (Claude Opus 5.5).} Reparamos el dataset completo con agentes de Claude Code (\cod{claude -p}, Opus 5.5) por lotes de expresiones. Cada agente recibió, por expresión, hasta seis definiciones con sus ejemplos y los pares de Mistral, y devolvió un par por cada par de entrada siguiendo reglas explícitas: usar \emph{una} definición por par, repartir los pares entre sentidos reales, frase chilena natural de 5 a 25 palabras que contenga la expresión, frase neutra que elimine \emph{todos} los chilenismos sin regionalismos de otros países y conservando persona, tiempo verbal y registro. La salida se validó con un JSON Schema y en Python; los lotes inválidos se reintentaron. Cada par quedó marcado como \textit{corregido} (54\,\%) o \textit{reescrito} (46\,\%), con una nota breve del cambio, y se conservaron los pares originales de Mistral para trazabilidad.
+\paragraph{Reparación (Claude Opus 5.5).} Reparamos el dataset completo con Claude Opus 5.5, por lotes de expresiones. Para cada expresión, el modelo recibió hasta seis definiciones con sus ejemplos y los pares de Mistral, y devolvió un par por cada par de entrada siguiendo reglas explícitas: usar \emph{una} definición por par, repartir los pares entre sentidos reales, frase chilena natural de 5 a 25 palabras que contenga la expresión, frase neutra que elimine \emph{todos} los chilenismos sin regionalismos de otros países y conservando persona, tiempo verbal y registro. La salida se validó con un JSON Schema y en Python; los lotes inválidos se reintentaron. Cada par quedó marcado como \textit{corregido} (54\,\%) o \textit{reescrito} (46\,\%), con una nota breve del cambio, y se conservaron los pares originales de Mistral para trazabilidad.
 
 \paragraph{Estadísticas del dataset final.}
 \begin{itemize}
@@ -114,7 +114,7 @@ Reddit Chile & r/chile y r/RepublicadeChile vía Arctic Shift & Solo evaluación
   \item La expresión aparece en la frase chilena en el 93,5\,\% de los pares según búsqueda literal (el resto usa conjugaciones o variantes); la frase neutra elimina la expresión en el 99,7\,\%.
 \end{itemize}
 
-\paragraph{Split oficial.} Para que todos los modelos sean comparables fijamos un único split (semilla 42, determinista), estratificado por expresión: de los 5 pares de cada expresión, 4 van a train y 1 va a val o a test, alternando. Además, el par que sale se elige entre sentidos que tienen otro par en train. Resultado: 3.184 / 399 / 397 pares, con la misma proporción de expresiones de varias palabras (42,8--42,9\,\%) y de pares corregidos/reescritos en los tres. Este diseño mide la traducción de frases \emph{nuevas} con expresiones \emph{ya vistas}; no mide generalización a expresiones nuevas, que es lo que evalúa Reddit.
+\paragraph{Split oficial.} Para que todos los modelos sean comparables fijamos un único split (semilla 42, determinista), estratificado por expresión: de los 5 pares de cada expresión, 4 van a train y 1 va a val o a test, alternando. Como una expresión puede tener varios significados, el par que va a val o test se toma de un significado que tenga al menos otro par en train. Así el modelo ya vio ese significado y la evaluación no le pide adivinar un sentido nuevo. Resultado: 3.184 / 399 / 397 pares, con la misma proporción de expresiones de varias palabras (42,8--42,9\,\%) y de pares corregidos/reescritos en los tres. Este diseño mide la traducción de frases \emph{nuevas} con expresiones \emph{ya vistas}; no mide generalización a expresiones nuevas, que es lo que evalúa Reddit.
 
 \subsection{Corpus chileno para el pre-entrenamiento continuado}
 
@@ -176,7 +176,7 @@ mT0-large / mT5-large & enc.-dec. & LoRA $r=16$ en atención y MLP; LR $5\cdot10
 
 \subsection{Métricas}
 
-El pipeline de evaluación del grupo (\cod{evaluacion/}) recibe un CSV con las predicciones de cualquier modelo y calcula cuatro métricas. Ninguna basta por sí sola: BLEU premia copiar la frase de entrada, porque la referencia repite gran parte de ella; la retención de términos premia borrar la expresión aunque se pierda el sentido. Por eso la métrica principal es la del juez.
+El pipeline de evaluación del grupo recibe las predicciones de cualquier modelo y calcula cuatro métricas. Ninguna basta por sí sola: BLEU premia copiar la frase de entrada, porque la referencia repite gran parte de ella; la retención de términos premia borrar la expresión aunque se pierda el sentido. Por eso la métrica principal es la del juez.
 
 \begin{table}[h]
 \centering\small
@@ -327,6 +327,10 @@ Todos los modelos caen fuera de dominio (Figura~\ref{fig:caida}). Gemma pierde u
 
 \paragraph{Las métricas automáticas premian el comportamiento que falla.} En Reddit, Gemma elimina la jerga en el 96\,\% de los casos y retiene solo el 8\,\% de los términos, pero cambia el sentido en uno de cada cinco. ``Términos retenidos'' y ``jerga eliminada'' no ven ese error; BLEU tampoco, porque premia copiar. Solo una métrica de sentido (juez o humanos) lo detecta.
 
+\paragraph{La evaluación depende de Opus en tres roles.} Opus 5.5 escribió los 3.980 pares (los objetivos de train y las referencias de val y test), es el juez (y en test lee esas mismas referencias al puntuar) y es el techo de la línea base, cuyo 93,5\,\% sale de juzgarse a sí mismo contra sus propias referencias. Un juez LLM tiende a preferir textos parecidos a los suyos, y no medimos cuánto pesa ese sesgo aquí. Lo importante es que el sesgo no afecta a todos los modelos por igual: el ajuste consiste en entrenar a los modelos para que escriban como Opus, así que el sesgo crece junto con el tratamiento que queremos medir. El salto de Gemma de 7,6\,\% a 76,8\,\% mezcla una mejora real de calidad con un mayor parecido al estilo de Opus, y no podemos separarlos. Lo mismo vale para BLEU y BERTScore en test, que se calculan contra referencias de Opus; la única métrica independiente de Opus es la retención de términos, que es también la más débil. Por la misma razón, parte de la caída de test a Reddit podría deberse a que en Reddit el juez no tiene una referencia propia con la que el modelo coincida en estilo.
+
+\paragraph{Una destilación indirecta que funciona en parte.} Entrenar con salidas de un modelo grande es, en la práctica, destilación a nivel de secuencia (Kim y Rush~\cite{kim2016}): el modelo pequeño aprende a reproducir lo que el grande genera. En nuestro caso es indirecta, porque no fue un objetivo de diseño (Opus se usó para reparar datos) y porque Opus corrigió borradores de Mistral en vez de escribir desde cero. Dentro del dominio, el alumno se acerca al maestro (77\,\% frente a 93,5\,\%). Fuera de él cae a 49\,\%: copió la forma de las salidas de Opus (un chilenismo por frase, siempre reemplazado), pero no el conocimiento del léxico que permite a Opus traducir bien, y ese conocimiento no se transfiere con 3.184 ejemplos. No sabemos cuánto se aleja el alumno del maestro en Reddit, porque no evaluamos a Opus allí; y si lo hiciéramos, se estaría juzgando a sí mismo.
+
 \subsection{Conclusiones}
 
 \begin{enumerate}
@@ -342,7 +346,8 @@ Todos los modelos caen fuera de dominio (Figura~\ref{fig:caida}). Gemma pierde u
   \item \textbf{La evaluación fuera de dominio debe estar desde el principio.} Test comparte la distribución de train y sobreestimó la calidad en unos 28 puntos. Sin Reddit habríamos concluido que el problema estaba resuelto.
   \item \textbf{El dataset debe incluir los casos ``negativos''.} Habría que agregar un 15--25\,\% de pares de otros tipos, sacados del corpus y nunca de Reddit: palabras ambiguas en su sentido neutro (la frase queda igual), frases sin jerga (copia exacta), frases con varias expresiones y ruido, y paráfrasis conservadoras para expresiones opacas, donde prime el sentido sobre la eliminación de la jerga.
   \item \textbf{Hay fallas que ningún formato de pares arregla.} Las expresiones que el modelo nunca vio (\textit{rusio}, \textit{inti}) requieren conocimiento del léxico: un RAG con el diccionario en inferencia o un pre-entrenamiento con más cobertura.
-  \item \textbf{Una métrica de sentido es indispensable}, y el juez LLM debe calibrarse con evaluación humana. Planificamos esa calibración, pero no alcanzamos a hacer una evaluación humana sistemática; es la principal deuda de este trabajo, sobre todo porque el juez (Opus) también reescribió las referencias.
+  \item \textbf{Una métrica de sentido es indispensable}, pero el juez LLM debe validarse con evaluación humana.
+  \item \textbf{El proyecto tiene una deuda de métricas.} No comparamos la evaluación humana con la del juez sobre una misma muestra, así que no conocemos el acuerdo entre evaluadores (kappa de Cohen para ``aceptable'', kappa ponderado para sentido y fluidez) ni el acuerdo entre personas, que indica cuánto acuerdo se puede esperar en la tarea. Sin eso no podemos estimar el sesgo de Opus al puntuar modelos entrenados con datos que él mismo generó, y los porcentajes de aceptabilidad deben leerse como la opinión de Opus, no como calidad validada. Lo habría resuelto una muestra de 150--200 salidas, estratificada por modelo y por conjunto (test y Reddit), anotada a ciegas por dos personas con la misma rúbrica, revisando además si la diferencia entre Opus y las personas cambia según el modelo. Una alternativa más barata es un segundo juez de otra familia: si Opus favorece a los modelos ajustados más que ese otro juez, hay autopreferencia.
   \item \textbf{Fijar el split y el pipeline de evaluación temprano} permitió que cinco personas entrenaran modelos distintos en hardware distinto y aun así obtuvieran resultados comparables.
   \item \textbf{Una sola semilla no alcanza} para distinguir configuraciones cuyas diferencias son de décimas de BLEU; varias semillas habrían evitado sobreinterpretar la ablación.
   \item \textbf{La infraestructura cuesta tiempo.} Las sesiones de Colab se cortan y el Hub de Hugging Face limita los commits por hora; tuvimos que diseñar checkpoints reanudables y un monitoreo que no bloqueara las sesiones.
@@ -363,7 +368,7 @@ Etapa & Herramienta & Uso concreto \\
 Diseño y planificación & Claude & Apoyo para estructurar el documento de propuesta y el plan de trabajo a partir de nuestras ideas y del \textit{feedback} recibido. \\
 \textit{Scraping} del diccionario & Claude Code & Escribió y ejecutó el \textit{scraper} y el estudio de factibilidad; la extracción se corrió como rutina de Claude Code en la nube (los commits ``Avance del scraping'' aparecen con autor \textit{Claude}). La selección de términos fue manual. \\
 Generación de pares & Mistral-7B-Instruct & Generó los 4.010 pares iniciales con RAG sobre el diccionario (componente del sistema). \\
-Reparación del dataset & Claude Opus 5.5 (\cod{claude -p}) & Agentes por lotes corrigieron o reescribieron cada par según reglas escritas por nosotros, con salida validada por JSON Schema. Los 3.980 pares finales son de Opus. \\
+Reparación del dataset & Claude Opus 5.5 & Corrigió o reescribió por lotes cada par según reglas escritas por nosotros, con salida validada por JSON Schema. Los 3.980 pares finales son de Opus. \\
 Muestreo de Reddit & Claude Code & Escribió el script de muestreo y anonimización; la recolección de 143\,mil comentarios corrió como rutina de Claude Code en la nube. \\
 Código de entrenamiento & Claude Code & Asistió en la escritura de los notebooks de Gemma, Qwen y mT5/mT0 y de los scripts de lanzamiento y monitoreo. Claude Code también operó las sesiones de Colab mediante un servidor MCP para lanzar y seguir corridas. \\
 Evaluación & Claude Code; Opus 5.5 & Claude Code asistió en el pipeline \cod{evaluacion/} (detector de jerga, métricas). Opus 5.5 es el juez LLM de la evaluación y el techo de la línea base. \\
@@ -376,7 +381,7 @@ Este informe & Claude Code (Opus 5.5) & Armó la plantilla en \LaTeX{} (estructu
 \label{tab:ia}
 \end{table}
 
-\paragraph{Riesgos que consideramos.} (1)~Opus reescribió las referencias \emph{y} es el juez, por lo que puede favorecer salidas con su estilo; por eso lo tratamos como techo inflado y no comparamos ningún modelo contra él como si fuera un competidor. (2)~El juez no sabe qué modelo generó cada salida y usa una rúbrica fija. (3)~Los modelos ajustados son distintos de los que generaron y repararon los datos, lo que reduce el sesgo de autogeneración que la propuesta identificaba.
+\paragraph{Riesgos que consideramos.} (1)~Opus reescribió las referencias \emph{y} es el juez, por lo que puede favorecer salidas con su estilo; por eso lo tratamos como techo inflado y no comparamos ningún modelo contra él como si fuera un competidor. (2)~El juez no sabe qué modelo generó cada salida y usa una rúbrica fija. (3)~Los modelos ajustados son distintos de los que generaron y repararon los datos, lo que reduce el sesgo de autogeneración que la propuesta identificaba. Sin embargo, no lo elimina: al entrenar con pares de Opus, los modelos heredan su estilo, y un juez Opus puede favorecerlo (ver Discusión).
 
 % ======================================================================
 \section{Créditos}
@@ -400,5 +405,9 @@ Antonio Cáceres & Línea base sin ajuste (Gemma 4 E4B base e \textit{-it}, Qwen
 \end{table}
 
 \paragraph{Código y datos.} \url{https://github.com/matiaraos/NLP-ChiNeutro}.
+
+\begin{thebibliography}{9}
+\bibitem{kim2016} Y.~Kim y A.~M.~Rush. Sequence-Level Knowledge Distillation. En \textit{Proceedings of the 2016 Conference on Empirical Methods in Natural Language Processing (EMNLP)}, pp.~1317--1327, 2016.
+\end{thebibliography}
 
 \end{document}
